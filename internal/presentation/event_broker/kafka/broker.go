@@ -27,6 +27,7 @@ type broker struct {
 	log               logging.Logger
 	mu                sync.Mutex
 	readers           []*kafka.Reader
+	retryWorkers      resilience.KafkaRetryQueueWorkers
 }
 
 // NewBroker constructs the Kafka delivery adapter used by realtime-service.
@@ -62,24 +63,22 @@ func kafkaHeaders(ctx context.Context) []kafka.Header {
 
 func (b *broker) Subscribe(ctx context.Context, subject string, handler eb.MessageHandler) error {
 	group := b.group + "-" + strings.ReplaceAll(subject, ".", "-")
-	go func() {
-		if err := (resilience.KafkaRetryQueueConfig{Brokers: b.brokers, Group: group, MaxAttempts: resilience.DefaultRetryPolicy.MaxAttempts}).Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			b.log.Error("kafka retry queue stopped", logging.String("topic", resilience.RetryTopic(group)), logging.Err(err))
-		}
-	}()
+	b.retryWorkers.Start(ctx, resilience.KafkaRetryQueueConfig{Brokers: b.brokers, Group: group, MaxAttempts: resilience.DefaultRetryPolicy.MaxAttempts}, func(err error) {
+		b.log.Error("kafka retry queue stopped", logging.String("topic", resilience.RetryTopic(group)), logging.Err(err))
+	})
 
 	// One kafka-go reader is one stable consumer-group member. Kafka assigns
 	// all partitions for this topic to the member and keeps the assignment
 	// stable. Creating one reader per partition caused a rebalance for every
 	// reader and could leave a partition without fetch progress.
-	r := kafka.NewReader(kafka.ReaderConfig{
+	r := kafka.NewReader(kafkaprop.ConsumerReaderConfig(kafka.ReaderConfig{
 		Brokers:  b.brokers,
 		Topic:    subject,
 		GroupID:  group,
 		MinBytes: 1,
 		MaxBytes: 10e6,
 		MaxWait:  50 * time.Millisecond,
-	})
+	}))
 	b.mu.Lock()
 	b.readers = append(b.readers, r)
 	b.mu.Unlock()
